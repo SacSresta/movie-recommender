@@ -1,56 +1,106 @@
-import streamlit as st
+import os
 import pickle
+from pathlib import Path
+
 import pandas as pd
 import requests
+import streamlit as st
+
+APP_DIR = Path(__file__).resolve().parent
+MOVIES_PATH = APP_DIR / "movies_dict.pkl"
+SIMILARITY_PATH = APP_DIR / "similarity.pkl"
+TMDB_API_BASE = "https://api.themoviedb.org/3"
+TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
+
+
+def load_artifacts():
+    """Load the precomputed movie metadata and similarity matrix."""
+    missing = [path.name for path in (MOVIES_PATH, SIMILARITY_PATH) if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(
+            "Missing recommender artifact(s): "
+            + ", ".join(missing)
+            + ". See the README for setup instructions."
+        )
+
+    with MOVIES_PATH.open("rb") as movies_file:
+        movie_records = pickle.load(movies_file)
+    with SIMILARITY_PATH.open("rb") as similarity_file:
+        similarity_matrix = pickle.load(similarity_file)
+
+    movie_frame = pd.DataFrame(movie_records)
+    if "title" not in movie_frame or "id" not in movie_frame:
+        raise ValueError("movies_dict.pkl must contain movie records with 'title' and 'id'.")
+    if len(similarity_matrix) != len(movie_frame):
+        raise ValueError(
+            "The similarity matrix and movie metadata have different lengths. "
+            "Regenerate both artifacts from the same dataset."
+        )
+    return movie_frame, similarity_matrix
+
 
 def fetch_poster(movie_id):
-    url = f"https://api.themoviedb.org/3/movie/{movie_id}?language=en-US"
+    """Return a TMDB poster URL, or None when no token or poster is available."""
+    token = os.getenv("TMDB_API_READ_ACCESS_TOKEN")
+    if not token:
+        return None
 
-    headers = {
-        "accept": "application/json",
-        "Authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiIzZTQ1NWRjZTM5OWJiNzBkYzkxMWRmNTFiOThhYzhhMSIsIm5iZiI6MTcyNTI4MjQ0NS4zNzUzMTMsInN1YiI6IjY2ZDViNjdjNzg0NDQ1Njg4YTMwMjEwMSIsInNjb3BlcyI6WyJhcGlfcmVhZCJdLCJ2ZXJzaW9uIjoxfQ.zAr5hml6ssAxpyCeJCNnI9SR54Y9z29_seMycc2ZTjM"
-    }
+    response = requests.get(
+        f"{TMDB_API_BASE}/movie/{movie_id}",
+        params={"language": "en-US"},
+        headers={"Authorization": f"Bearer {token}", "accept": "application/json"},
+        timeout=10,
+    )
+    response.raise_for_status()
+    poster_path = response.json().get("poster_path")
+    return f"{TMDB_IMAGE_BASE}{poster_path}" if poster_path else None
 
-    response = requests.get(url, headers=headers)
-    data = response.json()
-    print(data)
-    return "https://image.tmdb.org/t/p/w500" + data['poster_path']
-    
 
-def recommend(movie):
-    movie_index = movies[movies['title'] == movie].index[0]
-    distances = similarity[movie_index]
-    movies_list = sorted(list(enumerate(distances)),reverse = True,key = lambda x:x[1])[1:6]
-    
-    recommended_movies = []
-    recommended_movies_poster = []
-    for i in movies_list:
-        movie_id = movies.iloc[i[0]].id
-        recommended_movies.append(movies.iloc[i[0]].title)
-        recommended_movies_poster.append(fetch_poster(movie_id=movie_id))
-    return recommended_movies,recommended_movies_poster
+def recommend(movie_title, movie_frame, similarity_matrix, limit=5):
+    """Return the highest-scoring movie records, excluding the selected movie."""
+    matches = movie_frame.index[movie_frame["title"] == movie_title].tolist()
+    if not matches:
+        raise ValueError(f"Movie not found: {movie_title}")
 
-movies_list = pickle.load(open('movies_dict.pkl','rb'))
-movies = pd.DataFrame(movies_list)
+    movie_index = matches[0]
+    scores = similarity_matrix[movie_index]
+    ranked_indices = sorted(
+        enumerate(scores), key=lambda item: item[1], reverse=True
+    )
+    ranked_indices = [index for index, _ in ranked_indices if index != movie_index][:limit]
+    return movie_frame.iloc[ranked_indices]
 
-similarity = pickle.load(open('similarity.pkl','rb'))
 
-st.title('Movie recommender System')
+st.set_page_config(page_title="Movie Recommender", page_icon="🎬", layout="wide")
+st.title("Movie Recommender")
+st.caption("Explore recommendations ranked by precomputed content similarity.")
 
-option = st.selectbox(
-    'Select a movie',
-    movies['title'].values
-    
-)
+try:
+    movies, similarity = load_artifacts()
+except (OSError, ValueError, pickle.UnpicklingError) as error:
+    st.error(str(error))
+    st.stop()
 
-if st.button('Recommend'):
-    names,posters = recommend(option)
-    # Using st.columns instead of st.beta_columns
-    cols = st.columns(5)
-    for i, col in enumerate(cols):
-        if i < len(names):
-            with col:
-                st.header(names[i])
-                st.image(posters[i])
+selected_title = st.selectbox("Choose a movie", movies["title"].dropna().tolist())
 
-    
+if st.button("Recommend", type="primary"):
+    try:
+        recommendations = recommend(selected_title, movies, similarity)
+    except (ValueError, IndexError, TypeError) as error:
+        st.error(f"Could not create recommendations: {error}")
+        st.stop()
+
+    columns = st.columns(min(5, len(recommendations)))
+    for column, (_, movie) in zip(columns, recommendations.iterrows()):
+        with column:
+            st.subheader(str(movie["title"]))
+            try:
+                poster_url = fetch_poster(movie["id"])
+            except requests.RequestException:
+                poster_url = None
+            if poster_url:
+                st.image(poster_url)
+            else:
+                st.caption(
+                    "Poster unavailable. Set TMDB_API_READ_ACCESS_TOKEN to enable posters."
+                )

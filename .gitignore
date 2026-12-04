@@ -1,2 +1,11 @@
-venv
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+.idea/
+.ipynb_checkpoints/
 similarity.pkl
